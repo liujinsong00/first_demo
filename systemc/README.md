@@ -24,7 +24,9 @@ UCIe v1 opcodes (`include/config/ucie_opcodes.hpp`): `READ`, `WRITE`, `WRITE_WIT
 
 The UCIe mem IF (`include/modules/ucie_mem_if.hpp`) implements credit-based flow control, outstanding-txn tracking, opcode decode, and protocol checks (length, byte-enable, duplicate txn id). Custom opcodes go through an optional handler hook.
 
-The DRAM controller (`include/modules/dram_controller.hpp`) is cycle-approximate for the locked HBM4-like geometry: per-bank state, FR-FCFS-style row-buffer hits, refresh (`tREFI`/`tRFC`), and relative energy hooks into `PowerMonitor`. Timing knobs live in `include/config/dram_timing.hpp`.
+The DRAM controller (`include/modules/dram_controller.hpp`) is cycle-approximate for the locked HBM4-like geometry: per-bank state, FR-FCFS-style row-buffer hits, refresh (`tREFI`/`tRFC`), and relative energy hooks into `PowerMonitor`. Timing knobs live in `include/config/dram_timing.hpp`. Page policy knob: `open` (keep row) vs `close` (precharge after CAS).
+
+`PerfMonitor` reports throughput (GB/s) and latency p50/p99. `PowerMonitor` reports relative energy/power from ACT/PRE/RD/WR/REF (+ idle) event rates.
 
 ## Layout
 

@@ -43,13 +43,22 @@ SC_MODULE(DramController) {
     std::uint64_t total_cmd_cycles{0};
   };
 
+  enum class PagePolicy : std::uint8_t {
+    kOpenPage = 0,   // keep row open (FR-FCFS hits)
+    kClosePage = 1,  // precharge after each column access
+  };
+
   SC_CTOR(DramController);
 
   void set_power_monitor(PowerMonitor* power) { power_ = power; }
+  void set_page_policy(PagePolicy policy) { page_policy_ = policy; }
+  PagePolicy page_policy() const { return page_policy_; }
+  void set_verbose(bool v) { verbose_ = v; }
 
   static AddressMap map_address(std::uint64_t address);
 
   const Stats& stats() const { return stats_; }
+  void reset_stats();
   void report(std::ostream& os = std::cout) const;
 
   // Test helpers.
@@ -104,6 +113,8 @@ SC_MODULE(DramController) {
   std::array<ChannelState, config::kNumChannels> channels_{};
   Stats stats_{};
   PowerMonitor* power_{nullptr};
+  PagePolicy page_policy_{PagePolicy::kOpenPage};
+  bool verbose_{true};
 };
 
 }  // namespace ai_mem

@@ -46,8 +46,20 @@ DramController::AddressMap DramController::map_address(std::uint64_t address) {
   return m;
 }
 
+void DramController::reset_stats() {
+  stats_ = Stats{};
+  for (auto& bank : banks_) {
+    bank = BankState{};
+  }
+  for (auto& ch : channels_) {
+    ch = ChannelState{};
+  }
+}
+
 void DramController::report(std::ostream& os) const {
-  os << "[dram_ctrl] rd=" << stats_.reads << " wr=" << stats_.writes
+  os << "[dram_ctrl] policy="
+     << (page_policy_ == PagePolicy::kClosePage ? "close" : "open")
+     << " rd=" << stats_.reads << " wr=" << stats_.writes
      << " hit=" << stats_.row_hits << " miss=" << stats_.row_misses
      << " act=" << stats_.activates << " pre=" << stats_.precharges
      << " ref=" << stats_.refreshes
@@ -80,18 +92,23 @@ void DramController::record_energy(dram::EnergyEvent ev) {
   switch (ev) {
     case dram::EnergyEvent::kActivate:
       power_->record_activate();
+      power_->record_busy_cycles(dram::kRCD);
       break;
     case dram::EnergyEvent::kPrecharge:
       power_->record_precharge();
+      power_->record_busy_cycles(dram::kRP);
       break;
     case dram::EnergyEvent::kRead:
       power_->record_read();
+      power_->record_busy_cycles(dram::kCL + dram::kBL / 2);
       break;
     case dram::EnergyEvent::kWrite:
       power_->record_write();
+      power_->record_busy_cycles(dram::kCL + dram::kBL / 2);
       break;
     case dram::EnergyEvent::kRefresh:
       power_->record_refresh();
+      power_->record_busy_cycles(dram::kRFC);
       break;
   }
 }
@@ -211,7 +228,9 @@ void DramController::do_refresh(std::uint32_t channel, sc_core::sc_time& delay) 
   stats_.total_cmd_cycles += dram::kRFC;
   record_energy(dram::EnergyEvent::kRefresh);
 
-  std::cout << "[dram_ctrl] REFRESH ch=" << channel << "\n";
+  if (verbose_) {
+    std::cout << "[dram_ctrl] REFRESH ch=" << channel << "\n";
+  }
 }
 
 void DramController::maybe_refresh(std::uint32_t channel,
@@ -232,25 +251,35 @@ void DramController::execute_frfcfs(SchedRequest& req, sc_core::sc_time& delay) 
 
   if (is_row_hit(bank, map.row)) {
     ++stats_.row_hits;
-    std::cout << "[dram_ctrl] HIT txn=" << req.mem->txn_id << " ch=" << map.channel
-              << " pc=" << map.pseudo_channel << " bank=" << map.bank
-              << " row=" << map.row << "\n";
+    if (verbose_) {
+      std::cout << "[dram_ctrl] HIT txn=" << req.mem->txn_id
+                << " ch=" << map.channel << " pc=" << map.pseudo_channel
+                << " bank=" << map.bank << " row=" << map.row << "\n";
+    }
     issue_column(map.channel, bank, req.is_write, delay);
   } else {
     ++stats_.row_misses;
-    std::cout << "[dram_ctrl] MISS txn=" << req.mem->txn_id << " ch=" << map.channel
-              << " pc=" << map.pseudo_channel << " bank=" << map.bank
-              << " row=" << map.row;
-    if (bank.phase == BankPhase::kActive) {
-      std::cout << " (precharge open_row=" << bank.open_row << ")";
+    if (verbose_) {
+      std::cout << "[dram_ctrl] MISS txn=" << req.mem->txn_id
+                << " ch=" << map.channel << " pc=" << map.pseudo_channel
+                << " bank=" << map.bank << " row=" << map.row;
+      if (bank.phase == BankPhase::kActive) {
+        std::cout << " (precharge open_row=" << bank.open_row << ")";
+      }
+      std::cout << "\n";
     }
-    std::cout << "\n";
 
     if (bank.phase == BankPhase::kActive) {
       issue_precharge(map.channel, bank, delay);
     }
     issue_activate(map.channel, bank, map.row, delay);
     issue_column(map.channel, bank, req.is_write, delay);
+  }
+
+  // Close-page policy: precharge after every column access (no row hits next).
+  if (page_policy_ == PagePolicy::kClosePage &&
+      bank.phase == BankPhase::kActive) {
+    issue_precharge(map.channel, bank, delay);
   }
 
   if (req.is_write) {
