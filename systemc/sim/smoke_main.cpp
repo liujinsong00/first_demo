@@ -1,17 +1,22 @@
 #include <array>
 #include <cstdlib>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <systemc>
 #include <vector>
 
 #include "config/dram_timing.hpp"
+#include "config/energy_table.hpp"
 #include "config/hbm4_geometry.hpp"
+#include "config/qos.hpp"
 #include "config/ucie_opcodes.hpp"
 #include "config/ucie_protocol.hpp"
 #include "modules/dram_controller.hpp"
+#include "modules/multi_channel_traffic.hpp"
 #include "modules/perf_monitor.hpp"
 #include "modules/power_monitor.hpp"
+#include "modules/qos_arbiter.hpp"
 #include "modules/stacked_dram_die.hpp"
 #include "modules/traffic_gen.hpp"
 #include "modules/ucie_mem_if.hpp"
@@ -19,6 +24,9 @@
 namespace {
 
 int g_failures = 0;
+
+// Configurable multi-channel stream count (CLI: --channels=N, default 8).
+unsigned g_num_channels = 8;
 
 void expect(bool cond, const char* msg) {
   if (!cond) {
@@ -55,13 +63,11 @@ void run_ai_traffic(ai_mem::TrafficGen& traffic, ai_mem::PerfMonitor& perf,
   const std::uint64_t wgt_base = 0xC00000;
 
   for (unsigned i = 0; i < n_stream; ++i) {
-    // Sequential streaming reads (row-buffer friendly under open-page).
     const std::uint64_t addr = act_base + static_cast<std::uint64_t>(i) * kLine;
     auto rd = traffic.issue(Opcode::kRead, addr, kLine);
     record_ok(perf, rd, kLine);
   }
   for (unsigned i = 0; i < n_update; ++i) {
-    // Strided writes (worse locality).
     const std::uint64_t addr =
         wgt_base + static_cast<std::uint64_t>(i) * (kLine * 17);
     auto wr = traffic.issue(Opcode::kWrite, addr, kLine, 0xA100ULL + i);
@@ -83,9 +89,7 @@ SweepPoint run_policy_sweep(ai_mem::TrafficGen& traffic, ai_mem::DramController&
   run_ai_traffic(traffic, perf, /*n_stream=*/48, /*n_update=*/16);
 
   perf.mark_window_end();
-  // Busy cycles tracked via DRAM energy hooks; finalize power window from busy.
   power.finalize_from_busy();
-  // Optional idle: treat total request latency span as elapsed if larger.
   const double lat_ns = perf.avg_latency_ns() * static_cast<double>(perf.txn_count());
   if (lat_ns > static_cast<double>(power.busy_cycles()) * ai_mem::dram::kClockNs) {
     power.finalize_window(lat_ns);
@@ -118,12 +122,15 @@ SC_MODULE(SmokeDriver) {
   ai_mem::StackedDramDie& die;
   ai_mem::PerfMonitor& perf;
   ai_mem::PowerMonitor& power;
+  ai_mem::QosArbiter& qos;
+  ai_mem::MultiChannelTraffic& multi;
   std::vector<SweepPoint>& sweep_out;
 
   SmokeDriver(sc_core::sc_module_name name, ai_mem::TrafficGen& tg,
               ai_mem::UcieMemIf& ifc, ai_mem::DramController& dram,
               ai_mem::StackedDramDie& stacked, ai_mem::PerfMonitor& pf,
-              ai_mem::PowerMonitor& pw, std::vector<SweepPoint>& sweep)
+              ai_mem::PowerMonitor& pw, ai_mem::QosArbiter& q,
+              ai_mem::MultiChannelTraffic& mch, std::vector<SweepPoint>& sweep)
       : sc_module(name),
         traffic(tg),
         ucie(ifc),
@@ -131,6 +138,8 @@ SC_MODULE(SmokeDriver) {
         die(stacked),
         perf(pf),
         power(pw),
+        qos(q),
+        multi(mch),
         sweep_out(sweep) {
     SC_THREAD(run_tests);
   }
@@ -275,6 +284,9 @@ SC_MODULE(SmokeDriver) {
       const auto a0 = ai_mem::DramController::map_address(0);
       const auto a1 = ai_mem::DramController::map_address(kLine);
       expect(a0.channel == 0 && a1.channel == 1, "sequential lines stripe channels");
+      const auto pinned = ai_mem::DramController::map_address(
+          ai_mem::ChannelLineAddress(7, 3));
+      expect(pinned.channel == 7, "ChannelLineAddress pins channel");
     }
 
     std::cout << "\n=== TC11: energy hooks wired ===\n";
@@ -295,7 +307,6 @@ SC_MODULE(SmokeDriver) {
 
     std::cout << "\n=== TC13: AI-ish traffic + page-policy sweep ===\n";
     {
-      // Restore credits for sweep volume.
       ucie.set_request_credits(ai_mem::ucie::kDefaultRequestCredits);
 
       auto open_pt =
@@ -313,7 +324,6 @@ SC_MODULE(SmokeDriver) {
              "both policies report throughput");
       expect(open_pt.relative_power > 0.0 && close_pt.relative_power > 0.0,
              "both policies report relative power");
-      // Open-page should not be worse on p50 for this streaming-heavy mix.
       expect(open_pt.p50_ns <= close_pt.p50_ns * 1.05,
              "open-page p50 not meaningfully worse than close-page");
     }
@@ -326,11 +336,129 @@ SC_MODULE(SmokeDriver) {
       power.report();
     }
 
-    // Leave controller in open-page for any post checks.
+    std::cout << "\n=== TC15: multi-channel concurrent traffic (N="
+              << g_num_channels << ") ===\n";
+    {
+      ucie.set_request_credits(64);
+      qos.set_policy(ai_mem::qos::Policy::kFifo);
+      qos.reset_stats();
+      ctrl.reset_stats();
+      ctrl.set_verbose(false);
+      ctrl.set_page_policy(ai_mem::DramController::PagePolicy::kOpenPage);
+
+      multi.configure_channel_stripe(/*txns_per_stream=*/6,
+                                     /*base_priority=*/1);
+      multi.run_all();
+
+      unsigned ok_streams = 0;
+      for (const auto& st : multi.last_stats()) {
+        if (st.ok == st.issued && st.issued > 0) {
+          ++ok_streams;
+        }
+        std::cout << "[multi] stream=" << st.stream_id << " ch=" << st.channel
+                  << " ok=" << st.ok << "/" << st.issued << "\n";
+      }
+      expect(ok_streams == multi.num_streams(),
+             "all multi-channel streams completed OK");
+      expect(ctrl.active_channel_count() == multi.num_streams(),
+             "DRAM saw accesses on all N channels");
+      expect(qos.total_grants() ==
+                 static_cast<std::uint64_t>(multi.num_streams()) * 6ull,
+             "QoS granted every multi-channel txn");
+      qos.report();
+      ctrl.report();
+      ctrl.set_verbose(true);
+    }
+
+    std::cout << "\n=== TC16: QoS strict priority under contention ===\n";
+    {
+      ucie.set_request_credits(64);
+      qos.set_policy(ai_mem::qos::Policy::kStrictPriority);
+      qos.reset_stats();
+      ctrl.set_verbose(false);
+
+      // Two streams, same txn count; stream0 high prio, stream1 low.
+      // Use first two streams of the multi harness.
+      expect(multi.num_streams() >= 2, "need >=2 streams for QoS test");
+      multi.set_stream_transactions(0, 12);
+      multi.set_stream_transactions(1, 12);
+      multi.set_stream_priority(0, 3);
+      multi.set_stream_priority(1, 0);
+      for (unsigned i = 2; i < multi.num_streams(); ++i) {
+        multi.set_stream_transactions(i, 0);
+      }
+
+      multi.stream(0).arm();
+      multi.stream(1).arm();
+      if (!multi.stream(0).done()) {
+        wait(multi.stream(0).done_event());
+      }
+      if (!multi.stream(1).done()) {
+        wait(multi.stream(1).done_event());
+      }
+
+      const auto high_g = qos.grants_for_stream(0);
+      const auto low_g = qos.grants_for_stream(1);
+      std::cout << "[qos] high_grants=" << high_g << " low_grants=" << low_g
+                << " priority_wins=" << qos.priority_wins()
+                << " max_depth=" << qos.max_depth_seen() << "\n";
+      expect(high_g == 12 && low_g == 12, "both priority streams completed");
+      expect(qos.max_depth_seen() >= 2, "streams overlapped in QoS queue");
+      expect(qos.priority_wins() > 0,
+             "strict priority preferred high over low while both pending");
+      qos.report();
+      ctrl.set_verbose(true);
+    }
+
+    std::cout << "\n=== TC17: weighted-fair QoS + energy absolute hooks ===\n";
+    {
+      ucie.set_request_credits(64);
+      qos.set_policy(ai_mem::qos::Policy::kWeightedFair);
+      qos.reset_stats();
+      qos.set_stream_weight(0, 2);
+      qos.set_stream_weight(1, 1);
+      ctrl.set_verbose(false);
+
+      multi.set_stream_transactions(0, 8);
+      multi.set_stream_transactions(1, 8);
+      multi.set_stream_priority(0, 1);
+      multi.set_stream_priority(1, 1);
+      for (unsigned i = 2; i < multi.num_streams(); ++i) {
+        multi.set_stream_transactions(i, 0);
+      }
+      multi.stream(0).arm();
+      multi.stream(1).arm();
+      if (!multi.stream(0).done()) {
+        wait(multi.stream(0).done_event());
+      }
+      if (!multi.stream(1).done()) {
+        wait(multi.stream(1).done_event());
+      }
+      expect(qos.grants_for_stream(0) == 8 && qos.grants_for_stream(1) == 8,
+             "weighted-fair drained both streams");
+      qos.report();
+
+      // Absolute power calibration hooks (relative tables remain default).
+      power.energy_table().report();
+      expect(!power.absolute_enabled(), "absolute scale off by default");
+      power.set_absolute_scale(1e-12);  // 1 pJ per relative unit (placeholder)
+      expect(power.absolute_enabled(), "absolute scale enabled via hook");
+      power.finalize_from_busy();
+      if (power.relative_power() > 0.0) {
+        expect(power.power_mw() > 0.0, "power_mW reports when scale set");
+        expect(power.energy_joules() > 0.0, "energy_J reports when scale set");
+      }
+      power.energy_table().clear_absolute_scale();
+      expect(!power.absolute_enabled(), "absolute scale cleared");
+      expect(power.power_mw() == 0.0, "mW gated when relative-only");
+      ctrl.set_verbose(true);
+    }
+
     ctrl.set_page_policy(ai_mem::DramController::PagePolicy::kOpenPage);
     ucie.report();
     ctrl.report();
     die.report();
+    qos.report();
     sc_core::sc_stop();
   }
 };
@@ -338,10 +466,18 @@ SC_MODULE(SmokeDriver) {
 }  // namespace
 
 int sc_main(int argc, char* argv[]) {
-  (void)argc;
-  (void)argv;
+  for (int i = 1; i < argc; ++i) {
+    const std::string arg = argv[i];
+    const std::string key = "--channels=";
+    if (arg.rfind(key, 0) == 0) {
+      const int n = std::atoi(arg.c_str() + key.size());
+      if (n >= 1 && n <= static_cast<int>(ai_mem::config::kNumChannels)) {
+        g_num_channels = static_cast<unsigned>(n);
+      }
+    }
+  }
 
-  std::cout << "AI Memory SystemC smoke sim (UCIe + DRAM + perf/power)\n";
+  std::cout << "AI Memory SystemC smoke sim (UCIe + DRAM + QoS + perf/power)\n";
   std::cout << "HBM4-like geometry: channels=" << ai_mem::config::kNumChannels
             << " PCs=" << ai_mem::config::kNumPseudoChannels
             << " banks/PC=" << ai_mem::config::kBanksPerPseudoChannel
@@ -349,23 +485,32 @@ int sc_main(int argc, char* argv[]) {
             << " SID=" << ai_mem::config::kNumSid
             << " ch/die=" << ai_mem::config::kChannelsPerDie
             << " capacity_GB=" << (ai_mem::config::kCapacityBytes >> 30) << "\n";
+  std::cout << "Multi-channel traffic N=" << g_num_channels
+            << " (override with --channels=N)\n";
 
   ai_mem::TrafficGen traffic("traffic_gen");
+  ai_mem::QosArbiter qos("qos_arbiter");
   ai_mem::UcieMemIf ucie("ucie_mem_if");
   ai_mem::DramController ctrl("dram_controller");
   ai_mem::StackedDramDie die("stacked_dram_die");
   ai_mem::PerfMonitor perf("perf_monitor");
   ai_mem::PowerMonitor power("power_monitor");
+  ai_mem::MultiChannelTraffic multi(g_num_channels, "mch");
   std::vector<SweepPoint> sweep;
 
   traffic.enable_auto_run(false);
   ctrl.set_power_monitor(&power);
+  qos.set_policy(ai_mem::qos::Policy::kFifo);
 
-  traffic.initiator_socket.bind(ucie.target_socket);
+  // traffic + N channel streams → QoS → UCIe → DRAM → die
+  traffic.initiator_socket.bind(qos.target_socket);
+  multi.bind_all(qos.target_socket);
+  qos.initiator_socket.bind(ucie.target_socket);
   ucie.initiator_socket.bind(ctrl.target_socket);
   ctrl.initiator_socket.bind(die.target_socket);
 
-  SmokeDriver driver("smoke_driver", traffic, ucie, ctrl, die, perf, power, sweep);
+  SmokeDriver driver("smoke_driver", traffic, ucie, ctrl, die, perf, power, qos,
+                     multi, sweep);
 
   sc_core::sc_start();
 

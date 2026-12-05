@@ -41,6 +41,7 @@ SC_MODULE(DramController) {
     std::uint64_t precharges{0};
     std::uint64_t refreshes{0};
     std::uint64_t total_cmd_cycles{0};
+    std::array<std::uint64_t, config::kNumChannels> per_channel_accesses{};
   };
 
   enum class PagePolicy : std::uint8_t {
@@ -58,6 +59,14 @@ SC_MODULE(DramController) {
   static AddressMap map_address(std::uint64_t address);
 
   const Stats& stats() const { return stats_; }
+  std::uint64_t channel_accesses(std::uint32_t channel) const {
+    if (channel >= config::kNumChannels) {
+      return 0;
+    }
+    return stats_.per_channel_accesses[channel];
+  }
+  // Count how many channels saw at least one access in the current stats window.
+  std::uint32_t active_channel_count() const;
   void reset_stats();
   void report(std::ostream& os = std::cout) const;
 

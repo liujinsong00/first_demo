@@ -19,6 +19,8 @@ add_library(ai_mem_core
   src/ucie_mem_if.cpp
   src/dram_controller.cpp
   src/stacked_dram_die.cpp
+  src/qos_arbiter.cpp
+  src/multi_channel_traffic.cpp
 )
 
 target_include_directories(ai_mem_core

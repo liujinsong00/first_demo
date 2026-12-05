@@ -6,12 +6,14 @@
 #include <systemc>
 
 #include "config/dram_timing.hpp"
+#include "config/energy_table.hpp"
 
 namespace ai_mem {
 
 // Relative activity-based power:
 //   energy = Σ(event_count × E_event) + idle_cycles × E_idle
 //   power  = energy / elapsed_time  (relative units; not absolute mW)
+// Absolute mW/J available when EnergyTable::joules_per_relative_unit > 0.
 SC_MODULE(PowerMonitor) {
   SC_CTOR(PowerMonitor)
       : read_events_(0),
@@ -23,13 +25,17 @@ SC_MODULE(PowerMonitor) {
         busy_cycles_(0),
         elapsed_ns_(0.0) {}
 
-  // Relative energy weights (unitless). Calibrate later if absolute data exists.
-  static constexpr double kERead = 1.0;
-  static constexpr double kEWrite = 1.2;
-  static constexpr double kEActivate = 3.0;
-  static constexpr double kEPrecharge = 2.5;
-  static constexpr double kERefresh = 4.0;
-  static constexpr double kEIdle = 0.05;  // per idle DRAM cycle
+  void set_energy_table(const dram::EnergyTable& table) { table_ = table; }
+  const dram::EnergyTable& energy_table() const { return table_; }
+  dram::EnergyTable& energy_table() { return table_; }
+
+  // Convenience hooks for absolute calibration (MAR-8).
+  void set_absolute_scale(double joules_per_relative_unit) {
+    table_.set_absolute_scale(joules_per_relative_unit);
+  }
+  bool load_energy_table(const char* path) {
+    return table_.load_from_file(path);
+  }
 
   void reset() {
     read_events_ = 0;
@@ -68,13 +74,14 @@ SC_MODULE(PowerMonitor) {
   }
 
   double event_energy() const {
-    return read_events_ * kERead + write_events_ * kEWrite +
-           activate_events_ * kEActivate + precharge_events_ * kEPrecharge +
-           refresh_events_ * kERefresh;
+    return read_events_ * table_.e_read + write_events_ * table_.e_write +
+           activate_events_ * table_.e_activate +
+           precharge_events_ * table_.e_precharge +
+           refresh_events_ * table_.e_refresh;
   }
 
   double relative_energy() const {
-    return event_energy() + static_cast<double>(idle_cycles_) * kEIdle;
+    return event_energy() + static_cast<double>(idle_cycles_) * table_.e_idle;
   }
 
   double elapsed_seconds() const { return elapsed_ns_ * 1e-9; }
@@ -86,6 +93,10 @@ SC_MODULE(PowerMonitor) {
     }
     return relative_energy() / secs;
   }
+
+  double energy_joules() const { return table_.to_joules(relative_energy()); }
+  double power_mw() const { return table_.to_mw(relative_power()); }
+  bool absolute_enabled() const { return table_.absolute_enabled(); }
 
   double rate_hz(std::uint64_t events) const {
     const double secs = elapsed_seconds();
@@ -113,9 +124,14 @@ SC_MODULE(PowerMonitor) {
        << " wr=" << rate_hz(write_events_) << " act=" << rate_hz(activate_events_)
        << " pre=" << rate_hz(precharge_events_)
        << " ref=" << rate_hz(refresh_events_) << "\n";
+    if (absolute_enabled()) {
+      os << "[power] absolute energy_J=" << energy_joules()
+         << " power_mW=" << power_mw() << "\n";
+    }
   }
 
  private:
+  dram::EnergyTable table_{};
   std::uint64_t read_events_;
   std::uint64_t write_events_;
   std::uint64_t activate_events_;
