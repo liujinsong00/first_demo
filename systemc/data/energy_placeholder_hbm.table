@@ -1,0 +1,42 @@
+# =============================================================================
+# PLACEHOLDER energy table — NOT silicon / JEDEC lab measurement data.
+# Approximate HBM-class command energies for SystemC bring-up and ranking only.
+# Replace with vendor-calibrated or datasheet-derived numbers when available.
+# =============================================================================
+#
+# Format: key = value   (# starts a comment)
+#
+# Absolute path A — picojoules per DRAM event (preferred for absolute mW):
+#   pj_read, pj_write, pj_activate, pj_precharge, pj_refresh, pj_idle
+#
+# Absolute path B — scale relative energy → Joules:
+#   joules_per_relative_unit
+#
+# Relative weights (optional overrides):
+#   e_read, e_write, e_activate, e_precharge, e_refresh, e_idle
+#
+# Flags:
+#   placeholder = 1     # marks output as non-silicon
+#   mode = absolute_pj  # informational
+
+mode = absolute_pj
+placeholder = 1
+
+# Relative weights (unitless; used for relative_energy / relative_power).
+e_read = 1.0
+e_write = 1.2
+e_activate = 3.0
+e_precharge = 2.5
+e_refresh = 4.0
+e_idle = 0.05
+
+# Absolute PLACEHOLDER picojoules / event (HBM-ish ballpark).
+pj_read = 90
+pj_write = 110
+pj_activate = 180
+pj_precharge = 150
+pj_refresh = 250
+pj_idle = 0.4
+
+# Scale path left off when pj_* are set (either path enables absolute reporting).
+joules_per_relative_unit = 0

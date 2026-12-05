@@ -1,0 +1,15 @@
+# PLACEHOLDER scale-only example — NOT silicon data.
+# Multiplies relative_energy by joules_per_relative_unit to get Joules.
+# Here: 1 relative unit ≡ 1 pJ.
+
+mode = scale
+placeholder = 1
+
+e_read = 1.0
+e_write = 1.2
+e_activate = 3.0
+e_precharge = 2.5
+e_refresh = 4.0
+e_idle = 0.05
+
+joules_per_relative_unit = 1.0e-12

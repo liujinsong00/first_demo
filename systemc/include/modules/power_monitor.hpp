@@ -12,8 +12,8 @@ namespace ai_mem {
 
 // Relative activity-based power:
 //   energy = Σ(event_count × E_event) + idle_cycles × E_idle
-//   power  = energy / elapsed_time  (relative units; not absolute mW)
-// Absolute mW/J available when EnergyTable::joules_per_relative_unit > 0.
+//   power  = energy / elapsed_time  (relative units)
+// Absolute mW/J when EnergyTable has pj_* and/or joules_per_relative_unit.
 SC_MODULE(PowerMonitor) {
   SC_CTOR(PowerMonitor)
       : read_events_(0),
@@ -29,10 +29,14 @@ SC_MODULE(PowerMonitor) {
   const dram::EnergyTable& energy_table() const { return table_; }
   dram::EnergyTable& energy_table() { return table_; }
 
-  // Convenience hooks for absolute calibration (MAR-8).
   void set_absolute_scale(double joules_per_relative_unit) {
     table_.set_absolute_scale(joules_per_relative_unit);
   }
+
+  void apply_placeholder_hbm_ish() {
+    table_ = dram::EnergyTable::PlaceholderHbmIsh();
+  }
+
   bool load_energy_table(const char* path) {
     return table_.load_from_file(path);
   }
@@ -56,7 +60,6 @@ SC_MODULE(PowerMonitor) {
 
   void record_busy_cycles(std::uint64_t cycles) { busy_cycles_ += cycles; }
 
-  // Finalize window: elapsed_ns from measured activity; idle = elapsed - busy.
   void finalize_window(double elapsed_ns) {
     elapsed_ns_ = std::max(0.0, elapsed_ns);
     const double elapsed_cycles = elapsed_ns_ / dram::kClockNs;
@@ -68,7 +71,6 @@ SC_MODULE(PowerMonitor) {
   }
 
   void finalize_from_busy() {
-    // When only busy cycles are known (blocking TLM delay accounting).
     elapsed_ns_ = static_cast<double>(busy_cycles_) * dram::kClockNs;
     idle_cycles_ = 0;
   }
@@ -94,9 +96,18 @@ SC_MODULE(PowerMonitor) {
     return relative_energy() / secs;
   }
 
-  double energy_joules() const { return table_.to_joules(relative_energy()); }
-  double power_mw() const { return table_.to_mw(relative_power()); }
+  double energy_joules() const {
+    return table_.absolute_energy_joules(
+        relative_energy(), read_events_, write_events_, activate_events_,
+        precharge_events_, refresh_events_, idle_cycles_);
+  }
+
+  double power_mw() const {
+    return table_.absolute_power_mw(energy_joules(), elapsed_seconds());
+  }
+
   bool absolute_enabled() const { return table_.absolute_enabled(); }
+  bool is_placeholder() const { return table_.placeholder; }
 
   double rate_hz(std::uint64_t events) const {
     const double secs = elapsed_seconds();
@@ -126,7 +137,8 @@ SC_MODULE(PowerMonitor) {
        << " ref=" << rate_hz(refresh_events_) << "\n";
     if (absolute_enabled()) {
       os << "[power] absolute energy_J=" << energy_joules()
-         << " power_mW=" << power_mw() << "\n";
+         << " power_mW=" << power_mw()
+         << (is_placeholder() ? " (PLACEHOLDER table)" : "") << "\n";
     }
   }
 
