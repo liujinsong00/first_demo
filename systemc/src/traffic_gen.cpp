@@ -1,6 +1,6 @@
 #include "modules/traffic_gen.hpp"
 
-#include <cstring>
+#include <array>
 #include <iostream>
 
 #include "config/hbm4_geometry.hpp"
@@ -8,18 +8,21 @@
 
 namespace ai_mem {
 
-void TrafficGen::issue(ucie::Opcode opcode, std::uint64_t addr, std::uint32_t len,
-                       std::uint64_t data) {
+IssueResult TrafficGen::issue(
+    ucie::Opcode opcode, std::uint64_t addr, std::uint32_t len, std::uint64_t data,
+    const std::optional<std::array<std::uint8_t, tlm_types::kMaxBeBytes>>& byte_enable,
+    std::optional<std::uint64_t> forced_txn_id) {
   tlm_types::MemRequest req;
   req.opcode = opcode;
   req.address = addr;
   req.length = len;
   req.data = data;
-  req.txn_id = next_txn_id_++;
-  if (opcode == ucie::Opcode::kWriteWithBe) {
+  req.txn_id = forced_txn_id.has_value() ? *forced_txn_id : next_txn_id_++;
+  if (byte_enable.has_value()) {
     req.byte_enable_valid = true;
-    req.byte_enable.fill(0xFF);
+    req.byte_enable = *byte_enable;
   }
+  // WRITE_WITH_BE without an explicit mask is a protocol error (UCIe IF rejects).
 
   tlm::tlm_generic_payload trans;
   sc_core::sc_time delay = sc_core::SC_ZERO_TIME;
@@ -41,13 +44,33 @@ void TrafficGen::issue(ucie::Opcode opcode, std::uint64_t addr, std::uint32_t le
   initiator_socket->b_transport(trans, delay);
   wait(delay);
 
-  if (trans.is_response_error()) {
-    std::cout << "[traffic_gen] ERROR txn=" << req.txn_id << "\n";
+  IssueResult result;
+  result.ok = !trans.is_response_error() &&
+              req.status == tlm_types::UcieStatus::kOk;
+  result.status = req.status;
+  result.txn_id = req.txn_id;
+  result.data = req.data;
+  result.delay = delay;
+  history_.push_back(result);
+
+  if (!result.ok) {
+    std::cout << "[traffic_gen] FAIL txn=" << result.txn_id
+              << " status=" << tlm_types::UcieStatusName(result.status) << "\n";
+  } else {
+    std::cout << "[traffic_gen] OK txn=" << result.txn_id;
+    if (opcode == ucie::Opcode::kRead) {
+      std::cout << " data=0x" << std::hex << result.data << std::dec;
+    }
+    std::cout << "\n";
   }
+  return result;
 }
 
 void TrafficGen::run() {
   wait(sc_core::SC_ZERO_TIME);
+  if (!auto_run_) {
+    return;
+  }
 
   const std::uint32_t line = config::kCacheLineBytes;
   const unsigned n = num_transactions_;
@@ -62,13 +85,17 @@ void TrafficGen::run() {
       case 1:
         issue(ucie::Opcode::kRead, addr, line);
         break;
-      default:
-        issue(ucie::Opcode::kWriteWithBe, addr, line, 0xBEBEBEBE00000000ULL | i);
+      default: {
+        std::array<std::uint8_t, tlm_types::kMaxBeBytes> be{};
+        be.fill(0xFF);
+        issue(ucie::Opcode::kWriteWithBe, addr, line, 0xBEBEBEBE00000000ULL | i,
+              be);
         break;
+      }
     }
   }
 
-  std::cout << "[traffic_gen] done (" << n << " transactions)\n";
+  std::cout << "[traffic_gen] auto-run done (" << n << " transactions)\n";
   sc_core::sc_stop();
 }
 

@@ -22,6 +22,8 @@ See `include/config/hbm4_geometry.hpp`:
 
 UCIe v1 opcodes (`include/config/ucie_opcodes.hpp`): `READ`, `WRITE`, `WRITE_WITH_BE`, with `kCustomBase+` reserved for future custom/atomics.
 
+The UCIe mem IF (`include/modules/ucie_mem_if.hpp`) implements credit-based flow control, outstanding-txn tracking, opcode decode, and protocol checks (length, byte-enable, duplicate txn id). Custom opcodes go through an optional handler hook.
+
 ## Layout
 
 ```
