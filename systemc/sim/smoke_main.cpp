@@ -371,15 +371,21 @@ SC_MODULE(SmokeDriver) {
     }
 
     std::cout << "\n=== TC16: QoS strict priority under contention ===\n";
-    {
+    if (multi.num_streams() < 2) {
+      std::cout << "[smoke] skip TC16 (need --channels>=2 for multi-stream QoS)\n";
+    } else {
       ucie.set_request_credits(64);
       qos.set_policy(ai_mem::qos::Policy::kStrictPriority);
       qos.reset_stats();
       ctrl.set_verbose(false);
 
-      // Two streams, same txn count; stream0 high prio, stream1 low.
-      // Use first two streams of the multi harness.
-      expect(multi.num_streams() >= 2, "need >=2 streams for QoS test");
+      // Two channel streams, same txn count; s0 high prio, s1 low.
+      const auto sid_hi = multi.stream(0).config().stream_id;
+      const auto sid_lo = multi.stream(1).config().stream_id;
+      expect(sid_hi != ai_mem::qos::kHostStreamId &&
+                 sid_lo != ai_mem::qos::kHostStreamId && sid_hi != sid_lo,
+             "channel stream ids distinct from host and each other");
+
       multi.set_stream_transactions(0, 12);
       multi.set_stream_transactions(1, 12);
       multi.set_stream_priority(0, 3);
@@ -397,8 +403,8 @@ SC_MODULE(SmokeDriver) {
         wait(multi.stream(1).done_event());
       }
 
-      const auto high_g = qos.grants_for_stream(0);
-      const auto low_g = qos.grants_for_stream(1);
+      const auto high_g = qos.grants_for_stream(sid_hi);
+      const auto low_g = qos.grants_for_stream(sid_lo);
       std::cout << "[qos] high_grants=" << high_g << " low_grants=" << low_g
                 << " priority_wins=" << qos.priority_wins()
                 << " max_depth=" << qos.max_depth_seen() << "\n";
@@ -412,31 +418,47 @@ SC_MODULE(SmokeDriver) {
 
     std::cout << "\n=== TC17: weighted-fair QoS + energy absolute hooks ===\n";
     {
-      ucie.set_request_credits(64);
-      qos.set_policy(ai_mem::qos::Policy::kWeightedFair);
-      qos.reset_stats();
-      qos.set_stream_weight(0, 2);
-      qos.set_stream_weight(1, 1);
-      ctrl.set_verbose(false);
+      if (multi.num_streams() < 2) {
+        std::cout << "[smoke] skip WFQ multi-stream (need --channels>=2)\n";
+      } else {
+        ucie.set_request_credits(64);
+        qos.set_policy(ai_mem::qos::Policy::kWeightedFair);
+        qos.reset_stats();
+        const auto sid_hi = multi.stream(0).config().stream_id;
+        const auto sid_lo = multi.stream(1).config().stream_id;
+        qos.set_stream_weight(sid_hi, 3);
+        qos.set_stream_weight(sid_lo, 1);
+        ctrl.set_verbose(false);
 
-      multi.set_stream_transactions(0, 8);
-      multi.set_stream_transactions(1, 8);
-      multi.set_stream_priority(0, 1);
-      multi.set_stream_priority(1, 1);
-      for (unsigned i = 2; i < multi.num_streams(); ++i) {
-        multi.set_stream_transactions(i, 0);
+        multi.set_stream_transactions(0, 24);
+        multi.set_stream_transactions(1, 24);
+        multi.set_stream_priority(0, 1);
+        multi.set_stream_priority(1, 1);
+        for (unsigned i = 2; i < multi.num_streams(); ++i) {
+          multi.set_stream_transactions(i, 0);
+        }
+        multi.stream(0).arm();
+        multi.stream(1).arm();
+        if (!multi.stream(0).done()) {
+          wait(multi.stream(0).done_event());
+        }
+        if (!multi.stream(1).done()) {
+          wait(multi.stream(1).done_event());
+        }
+        expect(qos.grants_for_stream(sid_hi) == 24 &&
+                   qos.grants_for_stream(sid_lo) == 24,
+               "weighted-fair drained both streams");
+        const auto c_hi = qos.contention_grants_for_stream(sid_hi);
+        const auto c_lo = qos.contention_grants_for_stream(sid_lo);
+        std::cout << "[qos] WFQ contention_grants heavy=" << c_hi
+                  << " light=" << c_lo << " max_depth=" << qos.max_depth_seen()
+                  << "\n";
+        expect(qos.max_depth_seen() >= 2, "WFQ streams overlapped");
+        expect(c_hi > c_lo,
+               "heavier weight got more grants under contention (DRR)");
+        qos.report();
+        ctrl.set_verbose(true);
       }
-      multi.stream(0).arm();
-      multi.stream(1).arm();
-      if (!multi.stream(0).done()) {
-        wait(multi.stream(0).done_event());
-      }
-      if (!multi.stream(1).done()) {
-        wait(multi.stream(1).done_event());
-      }
-      expect(qos.grants_for_stream(0) == 8 && qos.grants_for_stream(1) == 8,
-             "weighted-fair drained both streams");
-      qos.report();
 
       // Absolute power calibration hooks (relative tables remain default).
       power.energy_table().report();
@@ -451,7 +473,6 @@ SC_MODULE(SmokeDriver) {
       power.energy_table().clear_absolute_scale();
       expect(!power.absolute_enabled(), "absolute scale cleared");
       expect(power.power_mw() == 0.0, "mW gated when relative-only");
-      ctrl.set_verbose(true);
     }
 
     ctrl.set_page_policy(ai_mem::DramController::PagePolicy::kOpenPage);

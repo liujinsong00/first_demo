@@ -87,7 +87,9 @@ MultiChannelTraffic::MultiChannelTraffic(unsigned num_streams,
   streams_.reserve(n);
   for (unsigned i = 0; i < n; ++i) {
     StreamConfig cfg;
-    cfg.stream_id = i;
+    // Channel streams start at kFirstChannelStreamId so they never collide
+    // with the host TrafficGen (qos::kHostStreamId).
+    cfg.stream_id = qos::kFirstChannelStreamId + i;
     cfg.channel = i % config::kNumChannels;
     cfg.priority = qos::kDefaultPriority;
     cfg.num_transactions = 8;

@@ -13,10 +13,14 @@ constexpr std::uint8_t kNumPriorityLevels = 4;               // 0=lowest .. 3=hi
 constexpr std::uint8_t kDefaultPriority = 1;
 constexpr std::uint32_t kDefaultWeight = 1;
 
+// Distinct logical stream ids: host TrafficGen vs channel streams.
+constexpr std::uint32_t kHostStreamId = 0;
+constexpr std::uint32_t kFirstChannelStreamId = 1;
+
 enum class Policy : std::uint8_t {
   kFifo = 0,             // arrival order (no reordering)
   kStrictPriority = 1,   // higher priority always first; FIFO within level
-  kWeightedFair = 2,     // deficit round-robin across streams (priority as weight boost)
+  kWeightedFair = 2,     // deficit-weighted round-robin (quantum ∝ weight)
 };
 
 inline constexpr const char* PolicyName(Policy p) {

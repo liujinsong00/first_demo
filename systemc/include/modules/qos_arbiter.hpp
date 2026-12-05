@@ -36,11 +36,7 @@ SC_MODULE(QosArbiter) {
   void set_verbose(bool v) { verbose_ = v; }
 
   void set_stream_weight(std::uint32_t stream_id, std::uint32_t weight) {
-    if (stream_id >= weights_.size()) {
-      weights_.resize(stream_id + 1, qos::kDefaultWeight);
-      deficit_.resize(stream_id + 1, 0);
-      grants_per_stream_.resize(stream_id + 1, 0);
-    }
+    ensure_stream(stream_id);
     weights_[stream_id] = weight == 0 ? 1 : weight;
   }
 
@@ -49,6 +45,14 @@ SC_MODULE(QosArbiter) {
       return 0;
     }
     return grants_per_stream_[stream_id];
+  }
+
+  // Grants issued while another request was also queued (contention window).
+  std::uint64_t contention_grants_for_stream(std::uint32_t stream_id) const {
+    if (stream_id >= contention_grants_.size()) {
+      return 0;
+    }
+    return contention_grants_[stream_id];
   }
 
   std::uint64_t total_grants() const { return granted_; }
@@ -65,6 +69,9 @@ SC_MODULE(QosArbiter) {
     for (auto& g : grants_per_stream_) {
       g = 0;
     }
+    for (auto& c : contention_grants_) {
+      c = 0;
+    }
     for (auto& d : deficit_) {
       d = 0;
     }
@@ -77,6 +84,9 @@ SC_MODULE(QosArbiter) {
       if (grants_per_stream_[i] > 0 ||
           (i < weights_.size() && weights_[i] != qos::kDefaultWeight)) {
         os << " s" << i << "=" << grants_per_stream_[i];
+        if (i < contention_grants_.size() && contention_grants_[i] > 0) {
+          os << "(c" << contention_grants_[i] << ")";
+        }
       }
     }
     os << "\n";
@@ -98,7 +108,9 @@ SC_MODULE(QosArbiter) {
   void scheduler();
   Pending* select_next();
   void ensure_stream(std::uint32_t stream_id);
-  void record_grant(std::uint32_t stream_id);
+  void record_grant(std::uint32_t stream_id, bool under_contention);
+  std::uint32_t effective_quantum(std::uint32_t stream_id,
+                                  std::uint8_t priority) const;
 
   qos::Policy policy_;
   bool verbose_;
@@ -107,6 +119,7 @@ SC_MODULE(QosArbiter) {
   std::vector<std::uint32_t> weights_;
   std::vector<std::int32_t> deficit_;
   std::vector<std::uint64_t> grants_per_stream_;
+  std::vector<std::uint64_t> contention_grants_;
   std::uint64_t granted_;
   std::uint64_t enqueued_;
   std::uint64_t priority_wins_{0};
