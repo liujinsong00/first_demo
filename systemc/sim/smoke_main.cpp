@@ -3,6 +3,7 @@
 #include <iostream>
 #include <systemc>
 
+#include "config/dram_timing.hpp"
 #include "config/hbm4_geometry.hpp"
 #include "config/ucie_opcodes.hpp"
 #include "modules/dram_controller.hpp"
@@ -28,10 +29,13 @@ void expect(bool cond, const char* msg) {
 SC_MODULE(SmokeDriver) {
   ai_mem::TrafficGen& traffic;
   ai_mem::UcieMemIf& ucie;
+  ai_mem::DramController& ctrl;
+  ai_mem::StackedDramDie& die;
 
   SmokeDriver(sc_core::sc_module_name name, ai_mem::TrafficGen& tg,
-              ai_mem::UcieMemIf& ifc)
-      : sc_module(name), traffic(tg), ucie(ifc) {
+              ai_mem::UcieMemIf& ifc, ai_mem::DramController& dram,
+              ai_mem::StackedDramDie& stacked)
+      : sc_module(name), traffic(tg), ucie(ifc), ctrl(dram), die(stacked) {
     SC_THREAD(run_tests);
   }
 
@@ -54,7 +58,7 @@ SC_MODULE(SmokeDriver) {
       auto rd = traffic.issue(Opcode::kRead, 0x100, kLine);
       expect(rd.ok, "READ accepted");
       expect(rd.status == UcieStatus::kOk, "READ status OK");
-      expect(rd.data != 0, "READ returned data from die stub");
+      expect(rd.data == 0x1111ULL, "READ-after-WRITE returns stored data");
     }
 
     std::cout << "\n=== TC3: WRITE_WITH_BE path (partial mask) ===\n";
@@ -153,7 +157,60 @@ SC_MODULE(SmokeDriver) {
              "credits acquired == released");
     }
 
+    std::cout << "\n=== TC8: DRAM row-hit vs row-miss latency ===\n";
+    {
+      const std::uint64_t base = 0x200000;
+      const auto hits_before = ctrl.stats().row_hits;
+      const auto misses_before = ctrl.stats().row_misses;
+
+      auto wr = traffic.issue(Opcode::kWrite, base, kLine, 0xCACEULL);
+      expect(wr.ok, "row-miss WRITE ok");
+
+      auto hit_rd = traffic.issue(Opcode::kRead, base, kLine);
+      expect(hit_rd.ok && hit_rd.data == 0xCACEULL, "row-hit READ returns data");
+      expect(ctrl.stats().row_hits == hits_before + 1, "row-hit counted");
+
+      // +64 MiB moves to a different row in the same bank (see map_address).
+      const std::uint64_t other_row = base + (1ULL << 26);
+      auto miss_rd = traffic.issue(Opcode::kRead, other_row, kLine);
+      expect(miss_rd.ok, "row-miss READ ok");
+      expect(ctrl.stats().row_misses >= misses_before + 2,
+             "row-misses accumulated");
+      expect(miss_rd.delay > hit_rd.delay,
+             "row-miss latency exceeds row-hit latency");
+    }
+
+    std::cout << "\n=== TC9: refresh insertion ===\n";
+    {
+      const auto refs_before = ctrl.stats().refreshes;
+      const auto map = ai_mem::DramController::map_address(0x300000);
+      ctrl.debug_force_refresh_due(map.channel);
+      auto rd = traffic.issue(Opcode::kRead, 0x300000, kLine);
+      expect(rd.ok, "READ after forced refresh-due ok");
+      expect(ctrl.stats().refreshes == refs_before + 1, "refresh issued");
+    }
+
+    std::cout << "\n=== TC10: address map geometry ===\n";
+    {
+      const auto a0 = ai_mem::DramController::map_address(0);
+      const auto a1 = ai_mem::DramController::map_address(kLine);
+      expect(a0.channel == 0 && a1.channel == 1, "sequential lines stripe channels");
+      expect(a0.sid < ai_mem::config::kNumSid, "SID in range");
+      expect(a0.pseudo_channel < ai_mem::config::kPseudoChannelsPerChannel,
+             "PC in range");
+      expect(a0.bank < ai_mem::config::kBanksPerPseudoChannel, "bank in range");
+    }
+
+    std::cout << "\n=== TC11: energy hooks wired ===\n";
+    {
+      expect(ctrl.stats().activates > 0, "controller recorded activates");
+      expect(ctrl.stats().precharges >= 0, "precharge counter live");
+      expect(die.stored_lines() > 0, "die retained written lines");
+    }
+
     ucie.report();
+    ctrl.report();
+    die.report();
     sc_core::sc_stop();
   }
 };
@@ -164,7 +221,7 @@ int sc_main(int argc, char* argv[]) {
   (void)argc;
   (void)argv;
 
-  std::cout << "AI Memory SystemC smoke sim (UCIe IF)\n";
+  std::cout << "AI Memory SystemC smoke sim (UCIe + DRAM ctrl)\n";
   std::cout << "HBM4-like geometry: channels=" << ai_mem::config::kNumChannels
             << " PCs=" << ai_mem::config::kNumPseudoChannels
             << " banks/PC=" << ai_mem::config::kBanksPerPseudoChannel
@@ -172,6 +229,10 @@ int sc_main(int argc, char* argv[]) {
             << " SID=" << ai_mem::config::kNumSid
             << " ch/die=" << ai_mem::config::kChannelsPerDie
             << " capacity_GB=" << (ai_mem::config::kCapacityBytes >> 30) << "\n";
+  std::cout << "DRAM timing: tCK=" << ai_mem::dram::kClockNs
+            << "ns CL=" << ai_mem::dram::kCL << " RCD=" << ai_mem::dram::kRCD
+            << " RP=" << ai_mem::dram::kRP << " REFI=" << ai_mem::dram::kREFI
+            << " RFC=" << ai_mem::dram::kRFC << "\n";
 
   ai_mem::TrafficGen traffic("traffic_gen");
   ai_mem::UcieMemIf ucie("ucie_mem_if");
@@ -181,12 +242,13 @@ int sc_main(int argc, char* argv[]) {
   ai_mem::PowerMonitor power("power_monitor");
 
   traffic.enable_auto_run(false);
+  ctrl.set_power_monitor(&power);
 
   traffic.initiator_socket.bind(ucie.target_socket);
   ucie.initiator_socket.bind(ctrl.target_socket);
   ctrl.initiator_socket.bind(die.target_socket);
 
-  SmokeDriver driver("smoke_driver", traffic, ucie);
+  SmokeDriver driver("smoke_driver", traffic, ucie, ctrl, die);
 
   sc_core::sc_start();
 
@@ -194,12 +256,13 @@ int sc_main(int argc, char* argv[]) {
   std::cout << "[smoke] ucie_accepted=" << ucie.accepted_count()
             << " rejected=" << ucie.rejected_count()
             << " completed=" << ucie.completed_count() << "\n";
+  power.report();
 
-  // Successful downstream completions should have touched the die.
   expect(die.access_count() >= 12, "die saw successful mem accesses");
   expect(ucie.outstanding_count() == 0, "UCIe outstanding drained");
   expect(ucie.credits_available() == ucie.max_credits(),
          "UCIe credits restored at end");
+  expect(power.relative_energy() > 0.0, "relative energy > 0 from DRAM events");
 
   if (g_failures == 0) {
     std::cout << "[smoke] PASS\n";
