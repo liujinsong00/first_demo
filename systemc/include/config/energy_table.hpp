@@ -166,13 +166,18 @@ struct EnergyTable {
 
   // Format: one `key=value` per line (whitespace around `=` allowed). `#` comments.
   // Keys: e_*, pj_*, joules_per_relative_unit, placeholder=0|1, mode=relative|scale|absolute_pj
+  // Each successful load resets absolute fields first so prior pj_* / scale cannot leak.
   bool load_from_file(const char* path, std::ostream& err = std::cerr) {
     std::ifstream in(path);
     if (!in) {
       err << "[energy_table] cannot open " << path << "\n";
       return false;
     }
+
+    // Fresh absolute mode for this file (relative e_* start from defaults too).
+    *this = EnergyTable{};
     bool any = false;
+    bool placeholder_key_seen = false;
     std::string line;
     while (std::getline(in, line)) {
       const auto hash = line.find('#');
@@ -202,6 +207,7 @@ struct EnergyTable {
         continue;
       }
       if (key == "placeholder") {
+        placeholder_key_seen = true;
         placeholder = (val == "1" || val == "true" || val == "TRUE");
         continue;
       }
@@ -236,13 +242,12 @@ struct EnergyTable {
     }
     if (any) {
       source = path;
-      if (placeholder || has_absolute_pj() || joules_per_relative_unit > 0.0) {
-        // Leave placeholder as loaded; default true for files under *placeholder*.
-        if (!placeholder) {
-          const std::string p(path);
-          if (p.find("placeholder") != std::string::npos) {
-            placeholder = true;
-          }
+      // Respect an explicit placeholder key. Only infer from the filename when
+      // the key is absent (bundled *placeholder* tables).
+      if (!placeholder_key_seen) {
+        const std::string p(path);
+        if (p.find("placeholder") != std::string::npos) {
+          placeholder = true;
         }
       }
     }

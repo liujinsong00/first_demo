@@ -1,5 +1,7 @@
 #include <array>
+#include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -513,8 +515,16 @@ SC_MODULE(SmokeDriver) {
       }
 
       expect(power.absolute_enabled(), "absolute reporting enabled after load");
-      expect(power.is_placeholder(),
-             "calibration table marked PLACEHOLDER (not silicon)");
+      // Default/bundled path must be PLACEHOLDER; user --energy-table may be silicon
+      // (placeholder=0) and must still pass.
+      if (g_energy_table_path.empty()) {
+        expect(power.is_placeholder(),
+               "bundled/default calibration table marked PLACEHOLDER");
+      } else if (power.is_placeholder()) {
+        std::cout << "[calib] note: loaded table still marked PLACEHOLDER\n";
+      } else {
+        std::cout << "[calib] note: loaded table is calibrated (placeholder=0)\n";
+      }
       power.energy_table().report();
 
       perf.mark_window_start();
@@ -532,21 +542,50 @@ SC_MODULE(SmokeDriver) {
       power.report();
       std::cout << "[calib] energy_J=" << power.energy_joules()
                 << " power_mW=" << power.power_mw()
-                << " (PLACEHOLDER — replace table for silicon)\n";
+                << (power.is_placeholder()
+                        ? " (PLACEHOLDER — replace table for silicon)\n"
+                        : " (calibrated table)\n");
 
       expect(power.energy_joules() > 0.0, "calib energy_J > 0");
       expect(power.power_mw() > 0.0, "calib power_mW > 0");
 
-      // Also verify scale-only example file loads when data dir present.
+      // Also verify scale-only example + reload clearing leftover pj_*.
 #ifdef AI_MEM_DATA_DIR
       {
         ai_mem::dram::EnergyTable scale_ex;
+        // Seed with absolute pj so a subsequent scale-only load must clear them.
+        scale_ex = ai_mem::dram::EnergyTable::PlaceholderHbmIsh();
+        expect(scale_ex.has_absolute_pj(), "seeded pj before scale reload");
         const std::string scale_path =
             std::string(AI_MEM_DATA_DIR) + "/energy_scale_example.table";
         const bool scale_ok = scale_ex.load_from_file(scale_path.c_str());
         expect(scale_ok && scale_ex.joules_per_relative_unit > 0.0,
                "scale example table loads");
         expect(scale_ex.placeholder, "scale example marked placeholder");
+        expect(!scale_ex.has_absolute_pj(),
+               "scale reload cleared leftover pj_* from prior table");
+
+        // Explicit placeholder=0 must win even if the path contains "placeholder".
+        {
+          const std::string override_path =
+              std::string(AI_MEM_DATA_DIR) + "/_tmp_silicon_override.table";
+          {
+            std::ofstream out(override_path);
+            out << "# synthetic silicon override named with placeholder in path\n";
+            out << "placeholder = 0\n";
+            out << "pj_read = 10\n";
+            out << "pj_write = 12\n";
+            out << "pj_activate = 20\n";
+            out << "pj_precharge = 15\n";
+            out << "pj_refresh = 25\n";
+            out << "pj_idle = 0.1\n";
+          }
+          ai_mem::dram::EnergyTable silicon;
+          const bool ok = silicon.load_from_file(override_path.c_str());
+          expect(ok && !silicon.placeholder,
+                 "explicit placeholder=0 respected despite path substring");
+          std::remove(override_path.c_str());
+        }
       }
 #endif
 
