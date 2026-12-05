@@ -1,0 +1,18 @@
+# Build trees
+build/
+**/build/
+cmake-build-*/
+
+# IDE / editor
+.idea/
+.vscode/
+*.swp
+*~
+
+# Compile DB / OS
+compile_commands.json
+.DS_Store
+
+# Local SystemC installs (if dropped in-tree)
+systemc-*/
+*.tar.gz
