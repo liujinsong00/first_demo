@@ -1,5 +1,7 @@
 #include <array>
+#include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -27,6 +29,8 @@ int g_failures = 0;
 
 // Configurable multi-channel stream count (CLI: --channels=N, default 8).
 unsigned g_num_channels = 8;
+// Optional energy table path (CLI: --energy-table=PATH). Empty → builtin placeholder.
+std::string g_energy_table_path;
 
 void expect(bool cond, const char* msg) {
   if (!cond) {
@@ -475,6 +479,134 @@ SC_MODULE(SmokeDriver) {
       expect(power.power_mw() == 0.0, "mW gated when relative-only");
     }
 
+    std::cout << "\n=== TC18: absolute power calibration (PLACEHOLDER tables) ===\n";
+    {
+      ucie.set_request_credits(ai_mem::ucie::kDefaultRequestCredits);
+      ctrl.set_page_policy(ai_mem::DramController::PagePolicy::kOpenPage);
+      ctrl.set_verbose(false);
+      ctrl.reset_stats();
+      perf.reset();
+      power.reset();
+
+      bool loaded = false;
+      if (!g_energy_table_path.empty()) {
+        loaded = power.load_energy_table(g_energy_table_path.c_str());
+        expect(loaded, "load_energy_table from --energy-table path");
+      } else {
+#ifdef AI_MEM_DATA_DIR
+        const std::string bundled =
+            std::string(AI_MEM_DATA_DIR) + "/energy_placeholder_hbm.table";
+        loaded = power.load_energy_table(bundled.c_str());
+        if (!loaded) {
+          std::cout << "[calib] bundled table missing (" << bundled
+                    << "); applying builtin PlaceholderHbmIsh()\n";
+          power.apply_placeholder_hbm_ish();
+          loaded = true;
+        } else {
+          std::cout << "[calib] loaded bundled PLACEHOLDER table: " << bundled
+                    << "\n";
+        }
+#else
+        power.apply_placeholder_hbm_ish();
+        loaded = true;
+        std::cout << "[calib] applied builtin PlaceholderHbmIsh()\n";
+#endif
+        expect(loaded, "placeholder energy table available");
+      }
+
+      expect(power.absolute_enabled(), "absolute reporting enabled after load");
+      // Default/bundled path must be PLACEHOLDER; user --energy-table may be silicon
+      // (placeholder=0) and must still pass.
+      if (g_energy_table_path.empty()) {
+        expect(power.is_placeholder(),
+               "bundled/default calibration table marked PLACEHOLDER");
+      } else if (power.is_placeholder()) {
+        std::cout << "[calib] note: loaded table still marked PLACEHOLDER\n";
+      } else {
+        std::cout << "[calib] note: loaded table is calibrated (placeholder=0)\n";
+      }
+      power.energy_table().report();
+
+      perf.mark_window_start();
+      run_ai_traffic(traffic, perf, /*n_stream=*/48, /*n_update=*/16);
+      perf.mark_window_end();
+      power.finalize_from_busy();
+      const double lat_ns =
+          perf.avg_latency_ns() * static_cast<double>(perf.txn_count());
+      if (lat_ns > static_cast<double>(power.busy_cycles()) * ai_mem::dram::kClockNs) {
+        power.finalize_window(lat_ns);
+      }
+
+      std::cout << "[calib] === absolute power report ===\n";
+      perf.report();
+      power.report();
+      std::cout << "[calib] energy_J=" << power.energy_joules()
+                << " power_mW=" << power.power_mw()
+                << (power.is_placeholder()
+                        ? " (PLACEHOLDER — replace table for silicon)\n"
+                        : " (calibrated table)\n");
+
+      expect(power.energy_joules() > 0.0, "calib energy_J > 0");
+      expect(power.power_mw() > 0.0, "calib power_mW > 0");
+
+      // Also verify scale-only example + reload clearing leftover pj_*.
+#ifdef AI_MEM_DATA_DIR
+      {
+        ai_mem::dram::EnergyTable scale_ex;
+        // Seed with absolute pj so a subsequent scale-only load must clear them.
+        scale_ex = ai_mem::dram::EnergyTable::PlaceholderHbmIsh();
+        expect(scale_ex.has_absolute_pj(), "seeded pj before scale reload");
+        const std::string scale_path =
+            std::string(AI_MEM_DATA_DIR) + "/energy_scale_example.table";
+        const bool scale_ok = scale_ex.load_from_file(scale_path.c_str());
+        expect(scale_ok && scale_ex.joules_per_relative_unit > 0.0,
+               "scale example table loads");
+        expect(scale_ex.placeholder, "scale example marked placeholder");
+        expect(!scale_ex.has_absolute_pj(),
+               "scale reload cleared leftover pj_* from prior table");
+
+        // Explicit placeholder=0 must win even if the path contains "placeholder".
+        // Write under /tmp with "placeholder" in the filename (not the source data dir).
+        {
+          const std::string override_path =
+              "/tmp/ai_mem_placeholder_silicon_override.table";
+          {
+            std::ofstream out(override_path);
+            out << "# synthetic silicon override; path contains 'placeholder'\n";
+            out << "placeholder = 0\n";
+            out << "pj_read = 10\n";
+            out << "pj_write = 12\n";
+            out << "pj_activate = 20\n";
+            out << "pj_precharge = 15\n";
+            out << "pj_refresh = 25\n";
+            out << "pj_idle = 0.1\n";
+          }
+          expect(override_path.find("placeholder") != std::string::npos,
+                 "temp path contains placeholder substring for heuristic");
+          ai_mem::dram::EnergyTable silicon;
+          silicon = ai_mem::dram::EnergyTable::PlaceholderHbmIsh();
+          expect(silicon.placeholder, "seeded PLACEHOLDER before override load");
+          const bool ok = silicon.load_from_file(override_path.c_str());
+          expect(ok && !silicon.placeholder,
+                 "explicit placeholder=0 respected despite path substring");
+          // Failed load must not wipe prior calibration.
+          {
+            ai_mem::dram::EnergyTable keep = silicon;
+            const bool bad = keep.load_from_file("/tmp/ai_mem_empty_or_missing.table");
+            expect(!bad && keep.absolute_enabled() && !keep.placeholder,
+                   "failed load leaves previous calibrated table intact");
+          }
+          std::remove(override_path.c_str());
+        }
+      }
+#endif
+
+      // Restore relative-only for any post checks.
+      power.set_energy_table(ai_mem::dram::EnergyTable{});
+      expect(!power.absolute_enabled(), "restored relative-only energy table");
+      ctrl.set_verbose(true);
+    }
+
     ctrl.set_page_policy(ai_mem::DramController::PagePolicy::kOpenPage);
     ucie.report();
     ctrl.report();
@@ -489,12 +621,15 @@ SC_MODULE(SmokeDriver) {
 int sc_main(int argc, char* argv[]) {
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
-    const std::string key = "--channels=";
-    if (arg.rfind(key, 0) == 0) {
-      const int n = std::atoi(arg.c_str() + key.size());
+    const std::string ch_key = "--channels=";
+    const std::string et_key = "--energy-table=";
+    if (arg.rfind(ch_key, 0) == 0) {
+      const int n = std::atoi(arg.c_str() + ch_key.size());
       if (n >= 1 && n <= static_cast<int>(ai_mem::config::kNumChannels)) {
         g_num_channels = static_cast<unsigned>(n);
       }
+    } else if (arg.rfind(et_key, 0) == 0) {
+      g_energy_table_path = arg.substr(et_key.size());
     }
   }
 
@@ -508,6 +643,12 @@ int sc_main(int argc, char* argv[]) {
             << " capacity_GB=" << (ai_mem::config::kCapacityBytes >> 30) << "\n";
   std::cout << "Multi-channel traffic N=" << g_num_channels
             << " (override with --channels=N)\n";
+  if (!g_energy_table_path.empty()) {
+    std::cout << "Energy table override: " << g_energy_table_path << "\n";
+  } else {
+    std::cout << "Energy calib: bundled PLACEHOLDER HBM-ish table "
+                 "(--energy-table=PATH to override)\n";
+  }
 
   ai_mem::TrafficGen traffic("traffic_gen");
   ai_mem::QosArbiter qos("qos_arbiter");

@@ -14,6 +14,8 @@ list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 #   export SYSTEMC_HOME=/path/to/systemc
 find_package(SystemC REQUIRED)
 
+set(AI_MEM_DATA_DIR "${CMAKE_CURRENT_SOURCE_DIR}/data")
+
 add_library(ai_mem_core
   src/traffic_gen.cpp
   src/ucie_mem_if.cpp
@@ -42,4 +44,27 @@ target_link_libraries(ai_mem_smoke
     ai_mem_core
 )
 
-install(TARGETS ai_mem_smoke RUNTIME DESTINATION bin)
+target_compile_definitions(ai_mem_smoke
+  PRIVATE
+    AI_MEM_DATA_DIR="${AI_MEM_DATA_DIR}"
+)
+
+add_executable(ai_mem_calib
+  sim/calib_main.cpp
+)
+
+target_link_libraries(ai_mem_calib
+  PRIVATE
+    ai_mem_core
+)
+
+target_compile_definitions(ai_mem_calib
+  PRIVATE
+    AI_MEM_DATA_DIR="${AI_MEM_DATA_DIR}"
+)
+
+# Copy reference tables next to build tree for convenience.
+file(COPY "${AI_MEM_DATA_DIR}" DESTINATION "${CMAKE_BINARY_DIR}")
+
+install(TARGETS ai_mem_smoke ai_mem_calib RUNTIME DESTINATION bin)
+install(DIRECTORY data/ DESTINATION share/ai_mem/data)
