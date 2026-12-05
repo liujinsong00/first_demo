@@ -1,0 +1,43 @@
+cmake_minimum_required(VERSION 3.16)
+project(ai_memory_systemc VERSION 0.1.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
+
+# Point CMake at your Accellera SystemC install:
+#   cmake -DSYSTEMC_HOME=/path/to/systemc -B build -S .
+# or:
+#   export SYSTEMC_HOME=/path/to/systemc
+find_package(SystemC REQUIRED)
+
+add_library(ai_mem_core
+  src/traffic_gen.cpp
+  src/ucie_mem_if.cpp
+  src/dram_controller.cpp
+  src/stacked_dram_die.cpp
+)
+
+target_include_directories(ai_mem_core
+  PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+
+target_link_libraries(ai_mem_core
+  PUBLIC
+    SystemC::systemc
+)
+
+add_executable(ai_mem_smoke
+  sim/smoke_main.cpp
+)
+
+target_link_libraries(ai_mem_smoke
+  PRIVATE
+    ai_mem_core
+)
+
+install(TARGETS ai_mem_smoke RUNTIME DESTINATION bin)
