@@ -566,12 +566,13 @@ SC_MODULE(SmokeDriver) {
                "scale reload cleared leftover pj_* from prior table");
 
         // Explicit placeholder=0 must win even if the path contains "placeholder".
+        // Write under /tmp with "placeholder" in the filename (not the source data dir).
         {
           const std::string override_path =
-              std::string(AI_MEM_DATA_DIR) + "/_tmp_silicon_override.table";
+              "/tmp/ai_mem_placeholder_silicon_override.table";
           {
             std::ofstream out(override_path);
-            out << "# synthetic silicon override named with placeholder in path\n";
+            out << "# synthetic silicon override; path contains 'placeholder'\n";
             out << "placeholder = 0\n";
             out << "pj_read = 10\n";
             out << "pj_write = 12\n";
@@ -580,10 +581,21 @@ SC_MODULE(SmokeDriver) {
             out << "pj_refresh = 25\n";
             out << "pj_idle = 0.1\n";
           }
+          expect(override_path.find("placeholder") != std::string::npos,
+                 "temp path contains placeholder substring for heuristic");
           ai_mem::dram::EnergyTable silicon;
+          silicon = ai_mem::dram::EnergyTable::PlaceholderHbmIsh();
+          expect(silicon.placeholder, "seeded PLACEHOLDER before override load");
           const bool ok = silicon.load_from_file(override_path.c_str());
           expect(ok && !silicon.placeholder,
                  "explicit placeholder=0 respected despite path substring");
+          // Failed load must not wipe prior calibration.
+          {
+            ai_mem::dram::EnergyTable keep = silicon;
+            const bool bad = keep.load_from_file("/tmp/ai_mem_empty_or_missing.table");
+            expect(!bad && keep.absolute_enabled() && !keep.placeholder,
+                   "failed load leaves previous calibrated table intact");
+          }
           std::remove(override_path.c_str());
         }
       }

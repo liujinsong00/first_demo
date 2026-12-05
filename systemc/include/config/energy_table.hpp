@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <exception>
 #include <fstream>
 #include <iostream>
 #include <string>
@@ -166,7 +167,8 @@ struct EnergyTable {
 
   // Format: one `key=value` per line (whitespace around `=` allowed). `#` comments.
   // Keys: e_*, pj_*, joules_per_relative_unit, placeholder=0|1, mode=relative|scale|absolute_pj
-  // Each successful load resets absolute fields first so prior pj_* / scale cannot leak.
+  // Parses into a temp table; only commits to *this on success so failed loads
+  // leave the previous calibration intact.
   bool load_from_file(const char* path, std::ostream& err = std::cerr) {
     std::ifstream in(path);
     if (!in) {
@@ -174,84 +176,108 @@ struct EnergyTable {
       return false;
     }
 
-    // Fresh absolute mode for this file (relative e_* start from defaults too).
-    *this = EnergyTable{};
-    bool any = false;
+    EnergyTable loaded{};
+    bool recognized = false;
     bool placeholder_key_seen = false;
     std::string line;
-    while (std::getline(in, line)) {
-      const auto hash = line.find('#');
-      if (hash != std::string::npos) {
-        line.resize(hash);
-      }
-      const auto eq = line.find('=');
-      if (eq == std::string::npos) {
-        continue;
-      }
-      auto trim = [](std::string s) {
-        const auto b = s.find_first_not_of(" \t\r\n");
-        if (b == std::string::npos) {
-          return std::string{};
+    try {
+      while (std::getline(in, line)) {
+        const auto hash = line.find('#');
+        if (hash != std::string::npos) {
+          line.resize(hash);
         }
-        const auto e = s.find_last_not_of(" \t\r\n");
-        return s.substr(b, e - b + 1);
-      };
-      const std::string key = trim(line.substr(0, eq));
-      const std::string val = trim(line.substr(eq + 1));
-      if (key.empty() || val.empty()) {
-        continue;
+        const auto eq = line.find('=');
+        if (eq == std::string::npos) {
+          continue;
+        }
+        auto trim = [](std::string s) {
+          const auto b = s.find_first_not_of(" \t\r\n");
+          if (b == std::string::npos) {
+            return std::string{};
+          }
+          const auto e = s.find_last_not_of(" \t\r\n");
+          return s.substr(b, e - b + 1);
+        };
+        const std::string key = trim(line.substr(0, eq));
+        const std::string val = trim(line.substr(eq + 1));
+        if (key.empty() || val.empty()) {
+          continue;
+        }
+        if (key == "mode") {
+          // Informational; pj_* / scale keys drive behavior.
+          continue;
+        }
+        if (key == "placeholder") {
+          placeholder_key_seen = true;
+          recognized = true;
+          loaded.placeholder = (val == "1" || val == "true" || val == "TRUE");
+          continue;
+        }
+        const double value = std::stod(val);
+        if (key == "e_read") {
+          loaded.e_read = value;
+          recognized = true;
+        } else if (key == "e_write") {
+          loaded.e_write = value;
+          recognized = true;
+        } else if (key == "e_activate") {
+          loaded.e_activate = value;
+          recognized = true;
+        } else if (key == "e_precharge") {
+          loaded.e_precharge = value;
+          recognized = true;
+        } else if (key == "e_refresh") {
+          loaded.e_refresh = value;
+          recognized = true;
+        } else if (key == "e_idle") {
+          loaded.e_idle = value;
+          recognized = true;
+        } else if (key == "pj_read") {
+          loaded.pj_read = value;
+          recognized = true;
+        } else if (key == "pj_write") {
+          loaded.pj_write = value;
+          recognized = true;
+        } else if (key == "pj_activate") {
+          loaded.pj_activate = value;
+          recognized = true;
+        } else if (key == "pj_precharge") {
+          loaded.pj_precharge = value;
+          recognized = true;
+        } else if (key == "pj_refresh") {
+          loaded.pj_refresh = value;
+          recognized = true;
+        } else if (key == "pj_idle") {
+          loaded.pj_idle = value;
+          recognized = true;
+        } else if (key == "joules_per_relative_unit") {
+          loaded.joules_per_relative_unit = value;
+          recognized = true;
+        }
+        // Unknown keys are ignored (do not count as recognized).
       }
-      any = true;
-      if (key == "mode") {
-        // Informational; pj_* / scale keys drive behavior.
-        continue;
-      }
-      if (key == "placeholder") {
-        placeholder_key_seen = true;
-        placeholder = (val == "1" || val == "true" || val == "TRUE");
-        continue;
-      }
-      const double value = std::stod(val);
-      if (key == "e_read") {
-        e_read = value;
-      } else if (key == "e_write") {
-        e_write = value;
-      } else if (key == "e_activate") {
-        e_activate = value;
-      } else if (key == "e_precharge") {
-        e_precharge = value;
-      } else if (key == "e_refresh") {
-        e_refresh = value;
-      } else if (key == "e_idle") {
-        e_idle = value;
-      } else if (key == "pj_read") {
-        pj_read = value;
-      } else if (key == "pj_write") {
-        pj_write = value;
-      } else if (key == "pj_activate") {
-        pj_activate = value;
-      } else if (key == "pj_precharge") {
-        pj_precharge = value;
-      } else if (key == "pj_refresh") {
-        pj_refresh = value;
-      } else if (key == "pj_idle") {
-        pj_idle = value;
-      } else if (key == "joules_per_relative_unit") {
-        joules_per_relative_unit = value;
+    } catch (const std::exception& ex) {
+      err << "[energy_table] parse error in " << path << ": " << ex.what()
+          << "\n";
+      return false;  // leave *this unchanged
+    }
+
+    if (!recognized) {
+      err << "[energy_table] no recognized keys in " << path << "\n";
+      return false;  // leave *this unchanged
+    }
+
+    loaded.source = path;
+    // Respect an explicit placeholder key. Only infer from the filename when
+    // the key is absent (bundled *placeholder* tables).
+    if (!placeholder_key_seen) {
+      const std::string p(path);
+      if (p.find("placeholder") != std::string::npos) {
+        loaded.placeholder = true;
       }
     }
-    if (any) {
-      source = path;
-      // Respect an explicit placeholder key. Only infer from the filename when
-      // the key is absent (bundled *placeholder* tables).
-      if (!placeholder_key_seen) {
-        const std::string p(path);
-        if (p.find("placeholder") != std::string::npos) {
-          placeholder = true;
-        }
-      }
-    }
-    return any;
+    *this = loaded;
+    return true;
   }
 
   void report(std::ostream& os = std::cout) const {
