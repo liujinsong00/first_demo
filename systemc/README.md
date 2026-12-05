@@ -1,10 +1,10 @@
 # AI Memory SystemC / TLM Scaffold
 
-Accellera SystemC + TLM-2.0 skeleton for the Mars AI-memory emulator:
+Accellera SystemC + TLM-2.0 model for the Mars AI-memory emulator:
 
-`host/traffic_gen → ucie_mem_if → dram_controller → stacked_dram_die`
+`host/traffic_gen (+ N channel streams) → qos_arbiter → ucie_mem_if → dram_controller → stacked_dram_die`
 
-plus `perf_monitor` and `power_monitor` stubs.
+plus `perf_monitor` and `power_monitor`.
 
 ## Locked geometry (HBM4-like)
 
@@ -24,9 +24,20 @@ UCIe v1 opcodes (`include/config/ucie_opcodes.hpp`): `READ`, `WRITE`, `WRITE_WIT
 
 The UCIe mem IF (`include/modules/ucie_mem_if.hpp`) implements credit-based flow control, outstanding-txn tracking, opcode decode, and protocol checks (length, byte-enable, duplicate txn id). Custom opcodes go through an optional handler hook.
 
-The DRAM controller (`include/modules/dram_controller.hpp`) is cycle-approximate for the locked HBM4-like geometry: per-bank state, FR-FCFS-style row-buffer hits, refresh (`tREFI`/`tRFC`), and relative energy hooks into `PowerMonitor`. Timing knobs live in `include/config/dram_timing.hpp`. Page policy knob: `open` (keep row) vs `close` (precharge after CAS).
+The DRAM controller (`include/modules/dram_controller.hpp`) is cycle-approximate for the locked HBM4-like geometry: per-bank state, FR-FCFS-style row-buffer hits, refresh (`tREFI`/`tRFC`), per-channel access counters, and relative energy hooks into `PowerMonitor`. Timing knobs live in `include/config/dram_timing.hpp`. Page policy knob: `open` (keep row) vs `close` (precharge after CAS).
 
-`PerfMonitor` reports throughput (GB/s) and latency p50/p99. `PowerMonitor` reports relative energy/power from ACT/PRE/RD/WR/REF (+ idle) event rates.
+### Multi-channel traffic + QoS
+
+- `MultiChannelTraffic` / `ChannelStream` drive **configurable N** concurrent streams (default 8, max 32), each pinned to a distinct DRAM channel via `ChannelLineAddress`.
+- `QosArbiter` muxes N+1 initiators (directed `TrafficGen` + channel streams) with policies: **fifo**, **strict_priority**, **weighted_fair** (`include/config/qos.hpp`).
+- Smoke CLI: `./build/ai_mem_smoke --channels=N`
+
+### Power / energy tables
+
+`PerfMonitor` reports throughput (GB/s) and latency p50/p99. `PowerMonitor` uses a relative `EnergyTable` (`include/config/energy_table.hpp`):
+
+- Default: relative-only (`joules_per_relative_unit == 0`)
+- Absolute hooks for later calibration: `set_absolute_scale(...)`, `load_energy_table(path)`, `power_mw()`, `energy_joules()`
 
 ## Layout
 
@@ -34,43 +45,36 @@ The DRAM controller (`include/modules/dram_controller.hpp`) is cycle-approximate
 systemc/
   CMakeLists.txt
   cmake/FindSystemC.cmake
-  include/config/          # geometry + UCIe opcodes
+  include/config/          # geometry, UCIe, QoS, energy table
   include/modules/         # SC_MODULE headers
   include/tlm/             # lightweight request/response types
   src/                     # module implementations
-  sim/smoke_main.cpp       # dummy-traffic smoke sim
+  sim/smoke_main.cpp       # TC1–TC17 smoke + sweeps
 ```
 
 ## Install SystemC (Accellera)
 
 ### Linux (apt / from source)
 
-Ubuntu/Debian do not always ship a packaged Accellera SystemC. Recommended:
-
 ```bash
-# deps
 sudo apt-get update
 sudo apt-get install -y build-essential cmake wget
 
-# SystemC 3.0.1 (or newer Accellera release)
 wget https://github.com/accellera-official/systemc/archive/refs/tags/3.0.1.tar.gz
 tar xf 3.0.1.tar.gz
 cd systemc-3.0.1
 mkdir build && cd build
 cmake .. -DCMAKE_INSTALL_PREFIX=$HOME/systemc-3.0.1 \
-         -DCMAKE_CXX_STANDARD=17
+         -DCMAKE_CXX_STANDARD=17 -DCMAKE_CXX_COMPILER=g++
 cmake --build . -j"$(nproc)"
 cmake --install .
 export SYSTEMC_HOME=$HOME/systemc-3.0.1
 ```
 
-If your distro provides a `libsystemc-dev` package, install that instead and set `SYSTEMC_HOME` to the prefix that contains `include/systemc` and `lib/libsystemc.so` (often `/usr`).
-
 ### macOS (Homebrew)
 
 ```bash
 brew install systemc cmake
-# Homebrew prefix varies by arch:
 export SYSTEMC_HOME="$(brew --prefix systemc)"
 ```
 
@@ -79,17 +83,17 @@ export SYSTEMC_HOME="$(brew --prefix systemc)"
 From this directory (`systemc/`):
 
 ```bash
-export SYSTEMC_HOME=/path/to/systemc   # required unless findable under /usr
+export SYSTEMC_HOME=/path/to/systemc
 cmake -S . -B build -DSYSTEMC_HOME="$SYSTEMC_HOME" -DCMAKE_CXX_COMPILER=g++
 cmake --build build -j"$(nproc)"
 export LD_LIBRARY_PATH="$SYSTEMC_HOME/lib:${LD_LIBRARY_PATH:-}"
 ./build/ai_mem_smoke
+./build/ai_mem_smoke --channels=16   # concurrent streams across 16 of 32 channels
 ```
 
-Expected: geometry banner, a few `[traffic_gen]` / `[ucie_mem_if]` / `[dram_ctrl]` / `[dram_die]` lines, then `[smoke] PASS`.
+Expected: geometry banner, TC1–TC17 checks, then `[smoke] PASS`.
 
 ## Notes
 
-- Power model is **relative activity** only (`PowerMonitor`); absolute mW deferred.
-- Perf collectors are stubs; wire into the TLM path in a later phase.
-- Controllers/dies are functional placeholders (fixed delays), not timing-accurate yet.
+- Power model defaults to **relative activity**; absolute mW is opt-in via energy-table scale / file load.
+- Controllers/dies are cycle-approximate functional models, not JEDEC-accurate RTL.

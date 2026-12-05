@@ -66,6 +66,9 @@ struct MemRequest {
   std::array<std::uint8_t, kMaxBeBytes> byte_enable{};
   bool byte_enable_valid{false};
   std::uint64_t txn_id{0};
+  // QoS / multi-stream metadata (consumed by QosArbiter; ignored elsewhere).
+  std::uint8_t priority{1};     // 0=lowest .. 3=highest
+  std::uint32_t stream_id{0};   // logical stream / channel owner
   UcieStatus status{UcieStatus::kIncomplete};
 };
 

@@ -11,13 +11,16 @@ namespace ai_mem {
 IssueResult TrafficGen::issue(
     ucie::Opcode opcode, std::uint64_t addr, std::uint32_t len, std::uint64_t data,
     const std::optional<std::array<std::uint8_t, tlm_types::kMaxBeBytes>>& byte_enable,
-    std::optional<std::uint64_t> forced_txn_id) {
+    std::optional<std::uint64_t> forced_txn_id, std::uint8_t priority,
+    std::uint32_t stream_id) {
   tlm_types::MemRequest req;
   req.opcode = opcode;
   req.address = addr;
   req.length = len;
   req.data = data;
   req.txn_id = forced_txn_id.has_value() ? *forced_txn_id : next_txn_id_++;
+  req.priority = priority;
+  req.stream_id = stream_id;
   if (byte_enable.has_value()) {
     req.byte_enable_valid = true;
     req.byte_enable = *byte_enable;

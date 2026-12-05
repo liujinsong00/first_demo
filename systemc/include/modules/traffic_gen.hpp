@@ -8,6 +8,7 @@
 #include <tlm_utils/simple_initiator_socket.h>
 #include <vector>
 
+#include "config/qos.hpp"
 #include "tlm/mem_types.hpp"
 
 namespace ai_mem {
@@ -39,7 +40,9 @@ SC_MODULE(TrafficGen) {
                     std::uint64_t data = 0,
                     const std::optional<std::array<std::uint8_t, tlm_types::kMaxBeBytes>>&
                         byte_enable = std::nullopt,
-                    std::optional<std::uint64_t> forced_txn_id = std::nullopt);
+                    std::optional<std::uint64_t> forced_txn_id = std::nullopt,
+                    std::uint8_t priority = 1,
+                    std::uint32_t stream_id = qos::kHostStreamId);
 
   const std::vector<IssueResult>& history() const { return history_; }
   void clear_history() { history_.clear(); }

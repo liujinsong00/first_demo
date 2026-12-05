@@ -56,6 +56,16 @@ void DramController::reset_stats() {
   }
 }
 
+std::uint32_t DramController::active_channel_count() const {
+  std::uint32_t n = 0;
+  for (std::uint32_t c = 0; c < config::kNumChannels; ++c) {
+    if (stats_.per_channel_accesses[c] > 0) {
+      ++n;
+    }
+  }
+  return n;
+}
+
 void DramController::report(std::ostream& os) const {
   os << "[dram_ctrl] policy="
      << (page_policy_ == PagePolicy::kClosePage ? "close" : "open")
@@ -63,7 +73,8 @@ void DramController::report(std::ostream& os) const {
      << " hit=" << stats_.row_hits << " miss=" << stats_.row_misses
      << " act=" << stats_.activates << " pre=" << stats_.precharges
      << " ref=" << stats_.refreshes
-     << " cmd_cycles=" << stats_.total_cmd_cycles << "\n";
+     << " cmd_cycles=" << stats_.total_cmd_cycles
+     << " active_ch=" << active_channel_count() << "\n";
 }
 
 void DramController::debug_force_refresh_due(std::uint32_t channel) {
@@ -286,6 +297,9 @@ void DramController::execute_frfcfs(SchedRequest& req, sc_core::sc_time& delay) 
     ++stats_.writes;
   } else {
     ++stats_.reads;
+  }
+  if (map.channel < config::kNumChannels) {
+    ++stats_.per_channel_accesses[map.channel];
   }
   req.done = true;
 }
